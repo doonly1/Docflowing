@@ -9,6 +9,7 @@ from flask import Blueprint, request, jsonify, g
 from server.auth import login_required
 from fb.database import get_db, get_visible_fb_ids
 from fb.decorators import _require_fb_permission, require_fb_perm, _is_admin
+from fb import file_counter
 
 fb_bp = Blueprint('fb', __name__, url_prefix='/api/fb')
 
@@ -221,7 +222,9 @@ def list_fb():
             if r:
                 visible_rows.append(r)
 
-    # 批量查询所有本地文件库的文件数（避免 N+1 SQL + 全量 JSON 解析）
+    # 批量查询所有本地文件库的文件数（避免 N+1 SQL + 全量 JSON 解析）。
+    # 优先读后台文件数扫描的缓存字段 file_count，旧数据兼容回退 total_files；
+    # 查不到的库不在 dict 中，由 _resolve_list_total_files 决定是否后台扫描。
     fb_file_counts = {}
     local_fb_ids = [(row['id'], row['owner_id']) for row in visible_rows if row['filebase_type'] not in ('net', 'remote')]
     if local_fb_ids:
@@ -231,11 +234,14 @@ def list_fb():
             for fb_id, owner_id in local_fb_ids:
                 conditions.append('(filebase_id = ? AND user_id = ?)')
                 params.extend([fb_id, owner_id])
-            batch_sql = f"""SELECT filebase_id, json_extract(state_json, '$.total_files') AS total_files
+            batch_sql = f"""SELECT filebase_id,
+                    COALESCE(json_extract(state_json, '$.file_count'),
+                             json_extract(state_json, '$.total_files')) AS total_files
                 FROM filebase_sync_states
                 WHERE {' OR '.join(conditions)}"""
             for r in db.execute(batch_sql, params).fetchall():
-                fb_file_counts[r['filebase_id']] = r['total_files'] or 0
+                if r['total_files'] is not None:
+                    fb_file_counts[r['filebase_id']] = r['total_files']
         except Exception:
             import logging
             logging.getLogger(__name__).warning('批量查询文件数失败，使用逐个回退')
@@ -276,7 +282,7 @@ def list_fb():
             'permission': permission,
             'filebase_type': row['filebase_type'] or 'local',
             'local_path': local_path,
-            'total_files': fb_file_counts.get(row['id'], _get_fb_file_count(row['id'], row['owner_id']))
+            'total_files': _resolve_list_total_files(row, fb_file_counts)
         })
 
     from p2p.models import RemoteFilebaseStore, TrustStore
@@ -303,62 +309,26 @@ def list_fb():
     return jsonify(result)
 
 
-def _get_fb_file_count(filebase_id: str, owner_id: str) -> int:
-    """获取文件库的文件总数，优先使用同步缓存，回退到数据库持久化状态，最后直接扫描磁盘"""
-    try:
-        from kb.sync_worker import get_sync_worker
-        worker = get_sync_worker()
-        stats = worker.get_filebase_stats(filebase_id)
-        if stats:
-            return stats['total_files']
-    except Exception:
-        import logging
-        logging.getLogger(__name__).debug('worker stats unavailable, falling back to sync_state', exc_info=True)
-    try:
-        from kb.sync_state import get_sync_state_manager
-        state_manager = get_sync_state_manager()
-        state = state_manager.load_state(owner_id, filebase_id)
-        if state.total_files > 0:
-            return state.total_files
-    except Exception:
-        import logging
-        logging.getLogger(__name__).debug('sync_state unavailable, falling back to disk scan', exc_info=True)
-    # 最后兜底：直接扫描磁盘
-    return _count_files_on_disk(filebase_id, owner_id)
+def _resolve_list_total_files(row, fb_file_counts):
+    """文件库列表卡片文件数的取值策略：
+    1) 有持久化/批量缓存 → 直接用；
+    2) 否则查进程内缓存或 sync worker 实时统计（只读、不碰磁盘）；
+    3) 仍无 → 投递后台扫描并返回 None，前端显示「扫描中…」占位，
+       扫描完成后经 /sync-status 轮询拿到真实数字。
 
-
-def _count_files_on_disk(filebase_id: str, owner_id: str) -> int:
-    """直接扫描文件库目录统计文件数，并回写 sync_state 避免重复扫描"""
-    try:
-        from fb.database import get_db
-        db = get_db()
-        row = db.execute("SELECT local_path FROM filebases WHERE id = ?", (filebase_id,)).fetchone()
-        if not row or not row['local_path']:
-            return 0
-        local_path = row['local_path']
-        if not os.path.isdir(local_path):
-            return 0
-        total = 0
-        for root, dirs, files in os.walk(local_path):
-            # 跳过隐藏文件和临时文件
-            dirs[:] = [d for d in dirs if not d.startswith('.') and not d.startswith('~')]
-            total += sum(1 for f in files if not f.startswith('.') and not f.startswith('~'))
-        # 回写 sync_state 缓存，避免下次再扫
-        if total > 0:
-            try:
-                from kb.sync_state import get_sync_state_manager
-                state_mgr = get_sync_state_manager()
-                state = state_mgr.load_state(owner_id, filebase_id)
-                state.total_files = total
-                state_mgr.save_state(owner_id, filebase_id, state)
-            except Exception:
-                import logging
-                logging.getLogger(__name__).debug('could not write sync_state cache', exc_info=True)
-        return total
-    except Exception:
-        import logging
-        logging.getLogger(__name__).exception('disk count failed')
+    历史实现会在请求线程里 os.walk 全盘计数，文件很多的本地库会让
+    /api/fb/list 阻塞数秒~数十秒，首页一直显示「刷新中」。这里保证
+    请求线程绝不执行磁盘遍历。网络/远程文件库没有本地文件数，返回 0。
+    """
+    if row['filebase_type'] in ('net', 'remote'):
         return 0
+    cached = fb_file_counts.get(row['id'])
+    if cached is not None:
+        return cached
+    total = file_counter.get_file_count(row['id'], row['owner_id'])
+    if total is None:
+        file_counter.ensure_scan(row['id'], row['owner_id'])
+    return total
 
 
 @fb_bp.route('/<fb_id>', methods=['PUT'])

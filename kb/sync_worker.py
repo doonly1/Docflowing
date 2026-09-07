@@ -224,6 +224,8 @@ class SyncWorker:
             self._cleanup_deleted(user_id, filebase_id, current_files, state)
 
             state.total_files = len(current_files)
+            state.file_count = len(current_files)
+            state.file_count_ts = time.time()
             self._state_manager.save_state(user_id, filebase_id, state)
 
             logger.info(
@@ -582,13 +584,32 @@ class SyncWorker:
             self._filebase_stats[filebase_id]['total_files'] = max(
                 self._filebase_stats[filebase_id]['total_files'] + delta, 0
             )
-        # 同时更新持久化状态
+        # 同时更新持久化状态。
+        # 注意增量基准：file_count（文件数后台扫描的缓存，对未开启同步的库
+        # 也可能已有值）优先于 total_files（同步专用，未跑过同步时为 0），
+        # 否则大库扫出 6000 后再上传几个文件会被错误地压成几。
         try:
             from kb.sync_state import get_sync_state_manager
             state_mgr = get_sync_state_manager()
             state = state_mgr.load_state(user_id, filebase_id)
-            state.total_files = max(state.total_files + delta, 0)
+            base = state.file_count if state.file_count is not None else state.total_files
+            new_total = max(base + delta, 0)
+            state.total_files = new_total
+            state.file_count = new_total
+            state.file_count_ts = time.time()
             state_mgr.save_state(user_id, filebase_id, state)
+            # 同步刷新文件数进程内缓存（fb/file_counter.py）
+            try:
+                from fb.file_counter import remember
+                remember(filebase_id, new_total)
+            except Exception:
+                pass
+            # 失效该用户文件库列表的接口缓存，使文件增删后刷新立即可见新文件数
+            try:
+                from fb.routes_base import _invalidate_list_cache
+                _invalidate_list_cache(user_id)
+            except Exception:
+                pass
         except Exception:
             logger.exception("Failed to update sync_state total_files")
 

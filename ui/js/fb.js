@@ -280,6 +280,9 @@ var FileBase = {
                 var initialCountHtml = '';
                 if (kb.total_files !== undefined && kb.total_files !== null) {
                     initialCountHtml = '<small style="color:#666;font-size:11px;">文件数: ' + kb.total_files + '</small>';
+                } else {
+                    // 文件数未知：后端正在后台统计（此前会导致列表接口同步 os.walk 卡「刷新中」）
+                    initialCountHtml = '<small style="color:#b8860b;font-size:11px;">文件数: 扫描中…</small>';
                 }
                 html += '<div class="fb-card" data-fb-id="' + kb.id + '" data-fb-permission="' + kb.permission + '" data-fb-name="' + escapeHtmlText(kb.name) + '" data-fb-type="' + (kb.filebase_type || 'local') + '" data-fb-local-path="' + escapeHtmlText(kb.local_path || '') + '" data-fb-display-path="' + escapeHtmlText(kb.display_path || '') + '" onclick="FileBase.openKb(\'' + kb.id + '\',\'' + kb.permission + '\',\'' + escapeJsForHtmlAttr(kb.name) + '\',\'' + escapeJsForHtmlAttr(kb.local_path || '') + '\',\'' + escapeJsForHtmlAttr(kb.display_path || '') + '\')">';
                 html += '<h3>📁 ' + escapeHtmlText(kb.name) + '</h3>';
@@ -314,19 +317,28 @@ var FileBase = {
             if (!statusEl || !res.success) return;
 
             var status = res.status || {};
-            var total = status.total_files || 0;
+            // scanning: 后端标记正在后台统计文件数; total_files 为 null 同样视为统计中。
+            // 此时显示「扫描中…」占位,不阻塞任何请求,扫完后端回写缓存,下次轮询变数字。
+            var total = status.total_files;
+            var scanning = !!res.scanning || total === null || total === undefined;
+            if (scanning) total = 0;
             var syncable = status.syncable_files || 0;
             var synced = status.synced_files || 0;
 
-            // 记录该库是否处于同步中,供轮询判断是否仍需继续
+            // 记录该库状态,供轮询判断是否仍需继续（同步中 / 文件数扫描中都要继续）
             this._syncStates = this._syncStates || {};
-            this._syncStates[kbId] = { is_syncing: !!res.is_syncing, enabled: !!res.enabled };
+            this._syncStates[kbId] = { is_syncing: !!res.is_syncing, enabled: !!res.enabled, scanning: scanning };
 
-            var text = '文件数: ' + total;
-            var color = '#666';
-            if (res.enabled) {
+            var text, color;
+            if (scanning) {
+                text = '文件数: 扫描中…';
+                color = '#b8860b';
+            } else if (res.enabled) {
                 text = '文件数:' + total + ' 同步:' + syncable + '/' + synced;
                 color = '#444';
+            } else {
+                text = '文件数: ' + total;
+                color = '#666';
             }
 
             statusEl.innerHTML = '<small style="color:' + color + ';font-size:11px;">' + text + '</small>';
@@ -392,21 +404,24 @@ var FileBase = {
                 this.stopSyncPolling();
                 return;
             }
-            // 仅统计当前仍在列表中的库;没有任何库处于同步中 → 空闲,停止轮询
+            // 仅统计当前仍在列表中的库;没有任何库处于同步中/文件数扫描中 → 空闲,停止轮询
             var presentIds = {};
             var present = grid.querySelectorAll('.fb-card-sync-status[data-fb-id]');
             for (var j = 0; j < present.length; j++) {
                 var pid = present[j].getAttribute('data-fb-id');
                 if (pid) presentIds[pid] = true;
             }
-            var anySyncing = false;
+            var keepPolling = false;
             for (var k in this._syncStates) {
-                if (presentIds[k] && this._syncStates[k] && this._syncStates[k].is_syncing) {
-                    anySyncing = true;
-                    break;
+                if (presentIds[k] && this._syncStates[k]) {
+                    var s = this._syncStates[k];
+                    if (s.is_syncing || s.scanning) {
+                        keepPolling = true;
+                        break;
+                    }
                 }
             }
-            if (!anySyncing) this.stopSyncPolling();
+            if (!keepPolling) this.stopSyncPolling();
         } finally {
             this._syncPollBusy = false;
         }

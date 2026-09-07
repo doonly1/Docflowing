@@ -6,7 +6,7 @@ from flask import Blueprint, request, jsonify, g
 from server.auth import login_required
 from fb.database import get_db
 from fb.decorators import _require_fb_permission, require_fb_perm
-from fb.routes_base import _count_files_on_disk
+from fb import file_counter
 
 fb_bp = Blueprint('fb', __name__, url_prefix='/api/fb')
 
@@ -123,7 +123,10 @@ def sync_now(filebase_id):
 def get_sync_status(filebase_id):
     """获取同步状态"""
     db = get_db()
-    kb_row = db.execute("SELECT owner_id, is_synced_to_kb, local_path FROM filebases WHERE id = ?", (filebase_id,)).fetchone()
+    kb_row = db.execute(
+        "SELECT owner_id, is_synced_to_kb, local_path, filebase_type FROM filebases WHERE id = ?",
+        (filebase_id,)
+    ).fetchone()
 
     if not kb_row:
         return jsonify({'success': False, 'message': '文件库不存在'}), 404
@@ -137,16 +140,23 @@ def get_sync_status(filebase_id):
         state = state_manager.load_state(kb_row['owner_id'], filebase_id)
 
         stats = worker.get_filebase_stats(filebase_id)
+        scanning = False
         if stats:
             total_files = stats['total_files']
             syncable_count = stats['syncable_files']
-        elif state.total_files > 0:
-            total_files = state.total_files
-            syncable_count = state.syncable_files
+        elif kb_row['filebase_type'] in ('net', 'remote'):
+            # 网络/远程文件库没有本地磁盘文件数
+            total_files = 0
+            syncable_count = 0
         else:
-            # 兜底：直接扫描磁盘
-            total_files = _count_files_on_disk(filebase_id, kb_row['owner_id'])
-            syncable_count = total_files
+            # 只读缓存（worker/内存/sync_state），命中即返回；
+            # 未命中则投递后台扫描并标记 scanning（total_files 为 null，
+            # 前端显示「扫描中…」），绝不在这里同步 os.walk 阻塞请求线程。
+            total_files = file_counter.get_file_count(filebase_id, kb_row['owner_id'])
+            syncable_count = 0
+            if total_files is None:
+                file_counter.ensure_scan(filebase_id, kb_row['owner_id'])
+                scanning = file_counter.is_scanning(filebase_id)
 
         is_syncing = filebase_id in worker._processing_filebases
         try:
@@ -159,6 +169,7 @@ def get_sync_status(filebase_id):
             'enabled': bool(kb_row['is_synced_to_kb']),
             'is_owner': kb_row['owner_id'] == g.user_id,
             'is_syncing': is_syncing,
+            'scanning': scanning,
             'status': {
                 'total_files': total_files,
                 'syncable_files': syncable_count,
@@ -175,6 +186,7 @@ def get_sync_status(filebase_id):
             'enabled': bool(kb_row['is_synced_to_kb']),
             'is_owner': kb_row['owner_id'] == g.user_id,
             'is_syncing': False,
+            'scanning': False,
             'status': {
                 'total_files': 0,
                 'syncable_files': 0,

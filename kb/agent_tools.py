@@ -563,11 +563,14 @@ def _execute_fb_list(args: Dict[str, Any], user_id: str) -> str:
         results = []
         for row in rows:
             file_count = 0
-            if row['local_path']:
-                # 优先使用 worker 缓存 / sync_state，避免每次全量 os.walk
+            if row['local_path'] and row['filebase_type'] not in ('net', 'remote'):
+                # 只读缓存（worker / sync_state / 进程内），不阻塞 agent 执行；
+                # 未命中时后台扫描，本工具先返回 null 文件数
                 try:
-                    from fb.routes_base import _get_fb_file_count
-                    file_count = _get_fb_file_count(row['id'], row['owner_id'])
+                    from fb import file_counter
+                    file_count = file_counter.get_file_count(row['id'], row['owner_id'])
+                    if file_count is None:
+                        file_counter.ensure_scan(row['id'], row['owner_id'])
                 except Exception:
                     pass
             results.append({

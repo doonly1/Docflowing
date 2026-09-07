@@ -34,6 +34,11 @@ class SyncState:
     total_files: int = 0
     syncable_files: int = 0
     synced_files: int = 0
+    # 文件数扫描缓存（与同步状态解耦）：None = 从未统计过；
+    # 由 fb/file_counter.py 后台扫描或文件增删的增量校正维护，
+    # 避免「未开启同步的库」每次都要在请求线程里 os.walk 全盘计数。
+    file_count: Optional[int] = None
+    file_count_ts: Optional[float] = None
     files: Dict[str, FileSyncState] = field(default_factory=dict)
     failed_files: List[Dict] = field(default_factory=list)
 
@@ -45,6 +50,8 @@ class SyncState:
             "total_files": self.total_files,
             "syncable_files": self.syncable_files,
             "synced_files": self.synced_files,
+            "file_count": self.file_count,
+            "file_count_ts": self.file_count_ts,
             "files": {
                 path: {
                     "source": state.source,
@@ -68,7 +75,9 @@ class SyncState:
             last_sync=data.get("last_sync"),
             total_files=data.get("total_files", 0),
             syncable_files=data.get("syncable_files", 0),
-            synced_files=data.get("synced_files", 0)
+            synced_files=data.get("synced_files", 0),
+            file_count=data.get("file_count"),
+            file_count_ts=data.get("file_count_ts")
         )
 
         files_data = data.get("files", {})
@@ -172,10 +181,17 @@ class SyncStateManager:
                 self._cache[cache_key] = state
             return state
 
-    def save_state(self, user_id: str, filebase_id: str, state: SyncState):
-        """保存同步状态到数据库"""
+    def save_state(self, user_id: str, filebase_id: str, state: SyncState,
+                   update_last_sync: bool = True):
+        """保存同步状态到数据库
+
+        update_last_sync=False 用于只更新文件数等辅助缓存、不想污染
+        「上次同步时间」语义的场景（如后台文件数扫描的回写）。
+        """
         cache_key = self._cache_key(user_id, filebase_id)
-        state.last_sync = time.time()
+        now = time.time()
+        if update_last_sync:
+            state.last_sync = now
 
         try:
             db = self._get_db()
@@ -188,7 +204,7 @@ class SyncStateManager:
                     state_json = excluded.state_json,
                     updated_at = excluded.updated_at
                 """,
-                (filebase_id, user_id, state_json, state.last_sync)
+                (filebase_id, user_id, state_json, now)
             )
             db.commit()
 
