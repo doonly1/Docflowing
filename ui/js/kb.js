@@ -628,6 +628,13 @@ var WikiKnowledge = {
                     sources = event.sources || [];
                     break;
 
+                case 'thinking':
+                    (function(evt) {
+                        var span = document.querySelector('#kb-typing .kb-chat-typing > span');
+                        if (span) span.textContent = '深度思考中，已输出 ' + (evt.chars || 0) + ' 字';
+                    })(event);
+                    break;
+
                 case 'token':
                     if (!hasFirstToken) {
                         hasFirstToken = true;
@@ -1947,22 +1954,43 @@ var WikiKnowledge = {
 
     showLLMSettings: function() {
         var self = this;
-        Promise.all([
-            apiFetch('/api/kb/llm-config', { method: 'GET' }).then(function(r) { return r.json(); }),
-            // 同时检测 CC Switch 状态
-            apiFetch('/api/kb/cc-switch-status', { method: 'GET' }).catch(function() { return null; })
-        ]).then(function(results) {
-            var data = results[0];
-            var ccData = results[1];
+        // 只先拉配置（很快），面板立刻出来；CC Switch 状态检测放后台补
+        // （代理未运行时 Windows 下 connect 被拒要约 2s，Promise.all 会拖住整个面板）
+        apiFetch('/api/kb/llm-config', { method: 'GET' }).then(function(r) { return r.json(); }).then(function(data) {
             if (!data.success) {
                 self.openSidebar('LLM 设置', '<div style="padding: 20px; text-align: center; color: #c00;">加载配置失败</div>');
                 return;
             }
-            var ccStatus = ccData && ccData.success ? ccData.status : null;
-            self._renderLLMSettings(data.config || {}, ccStatus);
+            var cfg = data.config || {};
+            self._renderLLMSettings(cfg, null);
+            if ((cfg.provider || 'openai') === 'cc_switch') {
+                self._loadCCSwitchStatus();
+            }
         }).catch(function(e) {
             self.openSidebar('LLM 设置', '<div style="padding: 20px; text-align: center; color: #c00;">加载失败: ' + self._escapeHtml(e.message) + '</div>');
         });
+    },
+
+    _ccStatusBannerHtml: function(ccStatus) {
+        var isRunning = ccStatus.reachable;
+        return '<div style="margin-bottom:12px;padding:8px 12px;border-radius:6px;font-size:12px;' +
+            (isRunning ? 'background:#f6ffed;border:1px solid #b7eb8f;color:#52c41a;' : 'background:#fff2f0;border:1px solid #ffccc7;color:#ff4d4f;') + '">' +
+            '<strong>CC Switch:</strong> ' + (isRunning ? '✅ 运行中' : '❌ 未运行') +
+            (ccStatus.base_url ? ' <code style="font-size:11px;">' + this._escapeHtml(ccStatus.base_url) + '</code>' : '') +
+            (ccStatus.error ? ' (' + this._escapeHtml(ccStatus.error) + ')' : '') +
+            '</div>';
+    },
+
+    _loadCCSwitchStatus: function() {
+        var self = this;
+        apiFetch('/api/kb/cc-switch-status', { method: 'GET', showError: false }).then(function(r) {
+            return r.json();
+        }).then(function(ccData) {
+            var el = document.getElementById('kb-llm-cc-status');
+            if (el && ccData && ccData.success && ccData.status) {
+                el.innerHTML = self._ccStatusBannerHtml(ccData.status);
+            }
+        }).catch(function() {});
     },
 
     _renderLLMSettings: function(config, ccStatus) {
@@ -1974,6 +2002,7 @@ var WikiKnowledge = {
         var model = config.model || '';
         var temperature = config.temperature !== undefined ? config.temperature : 0.7;
         var maxTokens = config.max_tokens !== undefined ? config.max_tokens : 4096;
+        var enableThinking = config.enable_thinking !== false;
         var ccProxyUrl = (config.cc_switch && config.cc_switch.proxy_url) || 'http://127.0.0.1:15721';
         var ccRoute = (config.cc_switch && config.cc_switch.route) || 'codex';
 
@@ -2018,15 +2047,12 @@ var WikiKnowledge = {
             modelOptions = '<option value="">-- 手动输入 --</option>';
         }
 
-        // CC Switch 状态
+        // CC Switch 状态（仅 CC Switch 模式展示；检测结果未到时先占位）
         var ccStatusHtml = '';
-        if (ccStatus) {
-            var isRunning = ccStatus.reachable;
-            ccStatusHtml = '<div style="margin-bottom:12px;padding:8px 12px;border-radius:6px;font-size:12px;' +
-                (isRunning ? 'background:#f6ffed;border:1px solid #b7eb8f;color:#52c41a;' : 'background:#fff2f0;border:1px solid #ffccc7;color:#ff4d4f;') + '">' +
-                '<strong>CC Switch:</strong> ' + (isRunning ? '✅ 运行中' : '❌ 未运行') +
-                (ccStatus.base_url ? ' <code style="font-size:11px;">' + self._escapeHtml(ccStatus.base_url) + '</code>' : '') +
-                (ccStatus.error ? ' (' + self._escapeHtml(ccStatus.error) + ')' : '') +
+        if (provider === 'cc_switch') {
+            ccStatusHtml = '<div id="kb-llm-cc-status">' +
+                (ccStatus ? self._ccStatusBannerHtml(ccStatus)
+                          : '<div style="margin-bottom:12px;padding:8px 12px;border-radius:6px;font-size:12px;background:#fafafa;border:1px solid #eee;color:#999;">正在检测 CC Switch 状态…</div>') +
                 '</div>';
         }
 
@@ -2110,6 +2136,14 @@ var WikiKnowledge = {
                     '<div class="kb-settings-section">' +
                         '<label class="kb-settings-label">最大 Token</label>' +
                         '<input id="kb-llm-max-tokens" type="number" value="' + maxTokens + '" min="1" max="131072" style="width:100%;padding:8px;border:1px solid #d9d9d9;border-radius:6px;font-size:13px;box-sizing:border-box;">' +
+                    '</div>' +
+
+                    '<div class="kb-settings-section">' +
+                        '<label class="kb-settings-label">思考模式</label>' +
+                        '<label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">' +
+                            '<input type="checkbox" id="kb-llm-enable-thinking"' + (enableThinking ? ' checked' : '') + '>' +
+                            '<span>允许模型深度思考（Qwen3 等；关闭后出字更快，仅对支持的模型生效）</span>' +
+                        '</label>' +
                     '</div>' +
                 '</div>' +
 
@@ -2316,7 +2350,8 @@ var WikiKnowledge = {
         apiFetch('/api/kb/llm-test', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ llm: llm })
+            body: JSON.stringify({ llm: llm }),
+            timeout: 60000
         }).then(function(resp) {
             return resp.json();
         }).then(function(data) {
@@ -2388,6 +2423,7 @@ var WikiKnowledge = {
             model: document.getElementById('kb-llm-model-input') ? document.getElementById('kb-llm-model-input').value.trim() : '',
             temperature: document.getElementById('kb-llm-temperature') ? parseFloat(document.getElementById('kb-llm-temperature').value) : 0.7,
             max_tokens: document.getElementById('kb-llm-max-tokens') ? parseInt(document.getElementById('kb-llm-max-tokens').value) || 4096 : 4096,
+            enable_thinking: document.getElementById('kb-llm-enable-thinking') ? document.getElementById('kb-llm-enable-thinking').checked : true,
             cc_switch: { proxy_url: ccProxyUrl, route: ccRoute },
         };
     },

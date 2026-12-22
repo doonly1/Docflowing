@@ -271,77 +271,6 @@ def call_llm(
         return None
 
 
-def call_llm_stream(
-    system_prompt: str,
-    user_query: str,
-    messages_history: List[Dict[str, str]] = None,
-    temperature: float = None,
-    max_tokens: int = None,
-    user_id: str = None,
-):
-    if not is_llm_available(user_id):
-        return
-
-    cfg = _get_llm_config(user_id)
-    api_key = cfg['api_key']
-    base_url = cfg['base_url'].rstrip('/')
-    # 基础 URL 安全校验：只允许 http/https，拒绝 file:///gopher:// 等
-    err = _validate_base_url(base_url)
-    if err:
-        logger.warning("LLM base_url 校验失败：%s", err)
-        return None
-    model = cfg['model']
-    temperature = temperature if temperature is not None else cfg.get('temperature', 0.7)
-    max_tokens = max_tokens if max_tokens is not None else cfg.get('max_tokens', 4096)
-
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    if messages_history:
-        messages.extend(messages_history)
-    messages.append({"role": "user", "content": user_query})
-
-    if not HAS_REQUESTS:
-        logger.error("requests 库未安装，无法调用 LLM")
-        return
-
-    try:
-        resp = _request_with_retry(
-            "POST", _safe_request_url(base_url, "/chat/completions"),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "stream": True,
-            },
-            timeout=120,
-            stream=True,
-        )
-        for line in resp.iter_lines():
-            if not line:
-                continue
-            line_str = line.decode('utf-8')
-            if line_str.startswith('data: '):
-                data_str = line_str[6:]
-                if data_str.strip() == '[DONE]':
-                    break
-                try:
-                    data = json.loads(data_str)
-                    delta = data.get("choices", [{}])[0].get("delta", {})
-                    content = delta.get("content")
-                    if content:
-                        yield content
-                except json.JSONDecodeError:
-                    continue
-    except Exception as e:
-        logger.error("LLM 流式调用失败 (重试耗尽): %s", e)
-
-
 _TITLE_PROMPT = (
     "Generate a short, descriptive title (3-7 words) for a conversation that starts with the "
     "following exchange. The title should capture the main topic or intent. "
@@ -442,6 +371,8 @@ def call_llm_with_tools(
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if cfg.get('enable_thinking') is False:
+            payload["enable_thinking"] = False
 
         try:
             resp = _request_with_retry(
@@ -572,6 +503,8 @@ def call_llm_with_tools_stream(
 
     full_content = ""
     total_tool_calls = 0
+    thinking_chars = 0
+    last_thinking_emit = 0.0
 
     for round_idx in range(max_tool_rounds + 1):
         if interrupt_event and interrupt_event.is_set():
@@ -588,6 +521,9 @@ def call_llm_with_tools_stream(
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        # 设置里显式关闭思考模式（Qwen3 等支持 enable_thinking 的模型；默认不传，避免不支持的服务商报错）
+        if cfg.get('enable_thinking') is False:
+            payload["enable_thinking"] = False
 
         request_url = _safe_request_url(base_url, "/chat/completions")
         logger.info("LLM 请求 → %s | model=%s | provider=%s", request_url, model, cfg.get('provider', 'openai'))
@@ -646,6 +582,15 @@ def call_llm_with_tools_stream(
 
                 delta = choices[0].get("delta", {})
                 finish_reason = choices[0].get("finish_reason")
+
+                # 思考模型（Qwen3 等）的思考过程只用于进度反馈，不计入回答正文
+                reasoning = delta.get("reasoning_content")
+                if reasoning:
+                    thinking_chars += len(reasoning)
+                    now_t = time.time()
+                    if now_t - last_thinking_emit >= 1.0:
+                        last_thinking_emit = now_t
+                        yield {"type": "thinking", "chars": thinking_chars}
 
                 # 文本 token
                 content = delta.get("content")

@@ -57,6 +57,7 @@ _DEFAULT_KB_CONFIG = {
         'model': '',
         'temperature': 0.7,
         'max_tokens': 4096,
+        'enable_thinking': True,        # False=向 OpenAI 兼容接口传 enable_thinking=false（Qwen3 等）
         # CC Switch 配置（默认代理端口 15721，用户可在 CC Switch 设置中修改）
         'cc_switch': {
             'proxy_url': 'http://127.0.0.1:15721',
@@ -157,7 +158,22 @@ def _load_raw(user_id: str = None) -> Dict[str, Any]:
     return dict(_DEFAULT_KB_CONFIG)
 
 
+def _resolve_user_id(user_id: str = None):
+    """未显式传 user_id 时按本机用户解析（桌面单用户，配置只有一份）。
+
+    以前 None 会静默返回默认值，脚本/测试里 get_llm_config() 拿到空配置很难察觉。
+    """
+    if user_id:
+        return user_id
+    try:
+        from server.auth import _get_node_id
+        return _get_node_id() or None
+    except Exception:
+        return None
+
+
 def get_kb_config(user_id: str = None) -> Dict[str, Any]:
+    user_id = _resolve_user_id(user_id)
     if user_id is None:
         return dict(_DEFAULT_KB_CONFIG)
     cache_key = user_id
@@ -195,6 +211,7 @@ def get_llm_config(user_id: str = None) -> Dict[str, Any]:
 
 def save_llm_config(llm_cfg: dict, user_id: str = None) -> bool:
     """保存 LLM 配置到用户配置文件，API Key 自动加密存储"""
+    user_id = _resolve_user_id(user_id)
     user_path = _get_user_kb_config_path(user_id)
 
     # 读取已有配置

@@ -222,6 +222,32 @@ class TestCallLLMWithToolsStream:
             list(call_llm_with_tools_stream('sys', 'hi', user_id=None))
         assert seen == ['Qwen/Qwen3-8B', 'test-model']
 
+    def test_thinking_events_and_enable_thinking_false(self):
+        """思考模型：reasoning_content 产出 thinking 进度事件（不计入正文）；enable_thinking=False 会进 payload"""
+        from kb.llm import call_llm_with_tools_stream
+        captured = {}
+
+        def fake_req(method, url, **kw):
+            captured['payload'] = kw.get('json', {})
+            return _FakeResp([
+                {'model': 'test-model', 'choices': [{'delta': {'reasoning_content': '思考' * 20}, 'finish_reason': None}]},
+                {'model': 'test-model', 'choices': [{'delta': {'content': '答'}, 'finish_reason': None}]},
+                {'model': 'test-model', 'choices': [{'delta': {}, 'finish_reason': 'stop'}]},
+            ])
+
+        cfg = dict(_FULL_CFG, enable_thinking=False)
+        with patch('kb.llm._get_llm_config', return_value=cfg), \
+                patch('kb.llm._validate_base_url', return_value=None), \
+                patch('kb.llm._request_with_retry', side_effect=fake_req):
+            events = list(call_llm_with_tools_stream('sys', 'hi', user_id=None))
+
+        assert captured['payload'].get('enable_thinking') is False
+        thinking = [e for e in events if e['type'] == 'thinking']
+        assert thinking and thinking[0]['chars'] == 40
+        done = [e for e in events if e['type'] == 'done'][0]
+        assert done['content'] == '答'
+        assert all('思考' not in e.get('content', '') for e in events if e['type'] == 'token')
+
     def test_tool_rounds_exhausted_returns_fallback(self):
         """轮次用尽仍无正文：必须给出兜底文案，不能返回空回复"""
         executor = lambda name, args: '{"success": true}'
