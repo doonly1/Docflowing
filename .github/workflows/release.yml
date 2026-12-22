@@ -21,6 +21,29 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
+      - name: 校验依赖清单一致
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          def names(path):
+              out = set()
+              for line in open(path, encoding='utf-8'):
+                  line = line.split('#', 1)[0].strip()
+                  if not line:
+                      continue
+                  m = re.match(r'([A-Za-z0-9_.\-]+)', line)
+                  if m:
+                      out.add(m.group(1).lower().replace('_', '-'))
+              return out
+          req = names('requirements.txt')
+          lock = names('requirements-lock.txt')
+          missing = sorted(req - lock)
+          if missing:
+              raise SystemExit(f"requirements-lock.txt 缺少 requirements.txt 中的包: {missing}")
+          print(f"依赖清单一致: {len(req)} 个包")
+          PY
+
       - name: 安装 NSIS（生成安装包）
         shell: pwsh
         run: choco install nsis -y --no-progress

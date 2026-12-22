@@ -12,6 +12,9 @@ beautifulsoup4==4.12.3
 # 表格 xlsx/xls 不做内容转换，仅文件名索引，故不需要 pandas/xlrd）
 markitdown[docx]==0.1.3
 
+# Anthropic SDK（CC Switch 模式 + claude 路由使用；requirements.txt 有，lock 不能漏）
+anthropic==0.125.0
+
 # Web 框架
 flask==3.0.3
 flask-cors==4.0.1
