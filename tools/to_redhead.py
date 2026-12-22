@@ -120,7 +120,7 @@ def add_seal_single(file_path):
     # 底边框：红色 FF0000、单实线、粗细 12（=1.5pt）、间距 5
     pPr.insert(1, parse_xml(
         '<w:pBdr {}>'.format(nsdecls('w')) +
-        '<w:bottom w:val="single" w:sz="12" w:space="5" w:color="FF0000"/>' +
+        '<w:bottom w:val="single" w:sz="15" w:space="5" w:color="FF0000"/>' +
         '</w:pBdr>'
     ))
     logger.info('文号：%s', wenhao)
