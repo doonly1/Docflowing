@@ -381,6 +381,10 @@ def agent_context():
         max_chars = data.get('max_chars', 10000)
         session_id = data.get('session_id')
         stream = data.get('stream', False)
+        # 对话窗口临时选用的模型（可选）；只放行常见模型名字符，空=沿用设置里的默认模型
+        model_override = (data.get('model') or '').strip()
+        if model_override and (len(model_override) > 200 or not re.match(r'^[A-Za-z0-9._:/@+\-]+$', model_override)):
+            model_override = ''
 
         if not query:
             return jsonify({'success': True, 'context': '', 'sources': [], 'session_id': session_id, 'llm_used': False})
@@ -530,6 +534,8 @@ def agent_context():
                 if _use_tools:
                     _stream_kwargs['tools'] = ALL_TOOL_SCHEMAS
                     _stream_kwargs['tool_executor'] = _tool_exec
+                if model_override:
+                    _stream_kwargs['model'] = model_override
 
                 def generate():
                     try:
@@ -565,6 +571,16 @@ def agent_context():
                                         sdb.add_message(session_id, "assistant", safe_content)
                                     except Exception:
                                         pass
+                    except Exception as e:
+                        # 生成过程中抛异常会让 SSE 连接被直接掐断（前端只能显示「连接已断开」），
+                        # 这里兜住：先记日志，再尽量把错误发成 SSE 事件
+                        import logging as _logging
+                        _logging.getLogger(__name__).exception("LLM 流式生成失败: %s", e)
+                        try:
+                            _err = {"type": "error", "message": f"生成失败: {e}"}
+                            yield f"data: {json.dumps(_err, ensure_ascii=False)}\n\n"
+                        except Exception:
+                            pass
                     finally:
                         interrupt_reg.unregister(session_key)
 
@@ -575,6 +591,8 @@ def agent_context():
             if _use_tools:
                 _non_stream_kwargs['tools'] = ALL_TOOL_SCHEMAS
                 _non_stream_kwargs['tool_executor'] = _tool_exec
+            if model_override:
+                _non_stream_kwargs['model'] = model_override
             try:
                 llm_result = _non_stream_func(
                     system_prompt=system_prompt,
@@ -826,6 +844,19 @@ def get_llm_models():
     data = request.get_json() or {}
     base_url = (data.get('base_url') or '').strip()
     api_key = (data.get('api_key') or '').strip()
+
+    # 对话窗口的模型选择器拿不到明文 Key（设置页回传的是掩码）：
+    # 缺省或带掩码时，用服务端已保存的配置补齐
+    if not base_url or not api_key or '****' in api_key:
+        try:
+            from .config import get_llm_config
+            stored = get_llm_config(g.user_id)
+            if not base_url:
+                base_url = (stored.get('base_url') or '').strip()
+            if not api_key or '****' in api_key:
+                api_key = (stored.get('api_key') or '').strip()
+        except Exception:
+            pass
 
     if not base_url:
         return jsonify({'success': False, 'message': '缺少 base_url'}), 200

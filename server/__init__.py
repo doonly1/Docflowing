@@ -18,7 +18,7 @@ sys.path.insert(0, project_root)
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-from logging_config import setup_logging, get_logger
+from logging_config import setup_logging, attach_file_logging, get_logger
 from server.middleware import setup_middleware
 from server.auth import auth_bp
 from server.workspace import workspace_bp
@@ -30,6 +30,7 @@ from p2p.node import NodeIdentity
 from p2p.discovery import NodeDiscovery
 
 setup_logging()
+attach_file_logging()
 logger = get_logger(__name__)
 
 _node_identity: NodeIdentity | None = None

@@ -313,6 +313,9 @@ var WikiKnowledge = {
                     '<div class="kb-chat-input-wrapper">' +
                         '<textarea id="kb-input" rows="1" placeholder="输入消息，检索与会话..." onkeydown="WikiKnowledge.handleKeyDown(event)" oninput="WikiKnowledge.autoResize(this)"></textarea>' +
                         '<div class="kb-chat-input-actions">' +
+                            '<select id="kb-chat-model-select" class="kb-chat-model-select" title="选择模型" onchange="WikiKnowledge._onChatModelChange()">' +
+                                '<option value="">默认模型</option>' +
+                            '</select>' +
                             '<button class="kb-chat-send-btn" onclick="WikiKnowledge.sendMessage()" title="发送">' +
                                 '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 2L11 13M22 2L15 22L11 13L2 9L22 2Z"/></svg>' +
                             '</button>' +
@@ -341,6 +344,73 @@ var WikiKnowledge = {
                 }
             });
         }
+
+        // 初始化输入框旁的模型选择器
+        this._initChatModelSelector();
+    },
+
+    // ==================== 对话窗口模型选择器 ====================
+
+    _chatDefaultModel: '',
+
+    _initChatModelSelector: function() {
+        var self = this;
+        var sel = document.getElementById('kb-chat-model-select');
+        if (!sel) return;
+        var saved = self._getSavedChatModel();
+        apiFetch('/api/kb/llm-config', { method: 'GET', showError: false, timeout: 10000 })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                var cfg = (data && data.success && data.config) || {};
+                var defaultModel = cfg.model || '';
+                self._chatDefaultModel = defaultModel;
+                self._renderChatModelOptions([], defaultModel, saved);
+                // 用服务端已保存的 Key 拉可用模型列表；拉不到就只留「默认」一项
+                apiFetch('/api/kb/llm-models', { method: 'POST', body: JSON.stringify({}), showError: false, timeout: 15000 })
+                    .then(function(r) { return r.json(); })
+                    .then(function(md) {
+                        if (md && md.success && md.models && md.models.length) {
+                            self._renderChatModelOptions(md.models, defaultModel, self._getSavedChatModel());
+                        }
+                    }).catch(function() {});
+            }).catch(function() {});
+    },
+
+    _getSavedChatModel: function() {
+        try { return localStorage.getItem('kb_chat_model') || ''; } catch (e) { return ''; }
+    },
+
+    _getSelectedChatModel: function() {
+        var sel = document.getElementById('kb-chat-model-select');
+        if (sel) return sel.value || '';
+        return this._getSavedChatModel();
+    },
+
+    _renderChatModelOptions: function(models, defaultModel, selected) {
+        var sel = document.getElementById('kb-chat-model-select');
+        if (!sel) return;
+        var list = (models || []).slice();
+        if (defaultModel && list.indexOf(defaultModel) === -1) list.unshift(defaultModel);
+        if (selected && list.indexOf(selected) === -1) selected = '';
+        var html = '<option value="">默认（' + this._escapeHtml(defaultModel || '跟随设置') + '）</option>';
+        for (var i = 0; i < list.length; i++) {
+            var m = list[i];
+            html += '<option value="' + this._escapeHtml(m) + '"' + (m === selected ? ' selected' : '') + '>' +
+                this._escapeHtml(m) + '</option>';
+        }
+        sel.innerHTML = html;
+        sel.value = selected || '';
+        sel.title = selected ? ('当前模型：' + selected) : ('默认模型：' + (defaultModel || '跟随设置'));
+    },
+
+    _onChatModelChange: function() {
+        var sel = document.getElementById('kb-chat-model-select');
+        if (!sel) return;
+        try {
+            if (sel.value) localStorage.setItem('kb_chat_model', sel.value);
+            else localStorage.removeItem('kb_chat_model');
+        } catch (e) {}
+        sel.title = sel.value ? ('当前模型：' + sel.value) : ('默认模型：' + (this._chatDefaultModel || '跟随设置'));
     },
 
     _switchToActive: function() {
@@ -384,7 +454,7 @@ var WikiKnowledge = {
 
     autoResize: function(textarea) {
         textarea.style.height = 'auto';
-        textarea.style.height = Math.min(textarea.scrollHeight, 120) + 'px';
+        textarea.style.height = Math.min(textarea.scrollHeight, 200) + 'px';
     },
 
     _navigateHistory: function(direction) {
@@ -454,11 +524,18 @@ var WikiKnowledge = {
         if (self.sessionId) {
             bodyData.session_id = self.sessionId;
         }
+        // 输入框旁选中的模型（为空则不传，后端沿用设置里的默认模型）
+        var chosenModel = self._getSelectedChatModel();
+        if (chosenModel) {
+            bodyData.model = chosenModel;
+        }
 
         apiFetch('/api/kb/agent/context', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(bodyData)
+            body: JSON.stringify(bodyData),
+            // 流式对话可能包含多轮工具调用，耗时远超 30s；不设超时，中断交给「停止」按钮
+            timeout: 0
         }).then(function(resp) {
             if (!resp.ok) {
                 throw new Error('服务器错误: ' + resp.status);
@@ -1920,17 +1997,18 @@ var WikiKnowledge = {
         // 生成模型选项
         var modelOptions = '';
         if (matchedProvider) {
-            var provider = null;
+            // 注意：不要用 provider 作变量名，会覆盖上面的引擎选择变量（var 函数级作用域）
+            var matchedProviderInfo = null;
             for (var i = 0; i < this.LLM_PROVIDERS.length; i++) {
                 if (this.LLM_PROVIDERS[i].name === matchedProvider) {
-                    provider = this.LLM_PROVIDERS[i];
+                    matchedProviderInfo = this.LLM_PROVIDERS[i];
                     break;
                 }
             }
-            if (provider && provider.models.length > 0) {
+            if (matchedProviderInfo && matchedProviderInfo.models.length > 0) {
                 modelOptions += '<option value="">-- 选择模型 --</option>';
-                for (var i = 0; i < provider.models.length; i++) {
-                    var m = provider.models[i];
+                for (var i = 0; i < matchedProviderInfo.models.length; i++) {
+                    var m = matchedProviderInfo.models[i];
                     var sel = (m === model) ? 'selected' : '';
                     modelOptions += '<option value="' + self._escapeHtml(m) + '" ' + sel + '>' + self._escapeHtml(m) + '</option>';
                 }

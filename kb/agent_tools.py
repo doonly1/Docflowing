@@ -417,6 +417,29 @@ FB_MOVE_RENAME_SCHEMA = {
     }
 }
 
+FB_SYNC_STATUS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "fb_sync_status",
+        "description": (
+            "Report the knowledge-base SYNC status of filebases: whether each library has KB sync enabled, "
+            "how many files are synced / pending / failed, whether a sync is running right now, and the last sync time. "
+            "Use this for any question about sync progress or whether syncing has finished — "
+            "never infer sync state by browsing directories."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "fb_id": {
+                    "type": "string",
+                    "description": "Optional filebase id (from fb_list). Omit to report every filebase."
+                }
+            },
+            "required": []
+        }
+    }
+}
+
 
 # ==================== 工具创建工具 ====================
 
@@ -523,6 +546,7 @@ ALL_TOOL_SCHEMAS = [
     WEB_SEARCH_SCHEMA, WIKI_READ_SCHEMA, WIKI_SEARCH_SCHEMA,
     FB_LIST_SCHEMA, FB_BROWSE_SCHEMA, FB_READ_SCHEMA,
     FB_SEARCH_SCHEMA, FB_CREATE_SCHEMA, FB_MOVE_RENAME_SCHEMA,
+    FB_SYNC_STATUS_SCHEMA,
     TOOL_CREATE_SCHEMA, TOOL_APPROVE_SCHEMA,
 ] + _USER_TOOL_SCHEMAS
 
@@ -584,6 +608,97 @@ def _execute_fb_list(args: Dict[str, Any], user_id: str) -> str:
     except Exception as e:
         logger.error("fb_list failed: %s", e)
         return json.dumps({"success": False, "error": f"列出文件库失败: {str(e)}"}, ensure_ascii=False)
+
+
+def _execute_fb_sync_status(args: Dict[str, Any], user_id: str) -> str:
+    """查询文件库的知识库同步状态（开启情况、已同步/待同步/失败数、是否正在同步、最近同步时间）"""
+    try:
+        from fb.database import get_db
+        db = get_db()
+        fb_id = (args.get("fb_id") or "").strip()
+        sql = ("SELECT id, name, owner_id, filebase_type, is_synced_to_kb "
+               "FROM filebases WHERE COALESCE(status, 'active') != 'trashed'")
+        params = ()
+        if fb_id:
+            sql += " AND id = ?"
+            params = (fb_id,)
+        rows = db.execute(sql, params).fetchall()
+        if not rows:
+            return json.dumps({"success": False, "error": "未找到文件库" + (f": {fb_id}" if fb_id else "")},
+                              ensure_ascii=False)
+
+        from kb.sync_state import get_sync_state_manager
+        state_manager = get_sync_state_manager()
+        try:
+            from kb.sync_worker import get_sync_worker
+            worker = get_sync_worker()
+        except Exception:
+            worker = None
+
+        from datetime import datetime
+        from collections import Counter
+        results = []
+        total_pending = total_unsynced = total_failed = 0
+        any_syncing = False
+        for row in rows:
+            owner = row['owner_id'] or user_id
+            syncable = failed = 0
+            last_sync = None
+            status_counts = {}
+            tracked = 0
+            try:
+                state = state_manager.load_state(owner, row['id'])
+                syncable = state.syncable_files or state.file_count or 0
+                last_sync = state.last_sync
+                counts = Counter(f.status for f in state.files.values())
+                tracked = len(state.files)
+                status_counts = dict(counts)
+                failed = counts.get('failed', 0)
+            except Exception as e:
+                logger.debug("fb_sync_status 读取状态失败 %s: %s", row['id'], e)
+
+            synced = status_counts.get('synced', 0)
+            pending = status_counts.get('pending', 0)
+            unsynced = max(syncable - synced, 0) if syncable else 0
+            is_syncing = False
+            if worker is not None:
+                try:
+                    is_syncing = row['id'] in worker._processing_filebases
+                except Exception:
+                    pass
+            total_pending += pending
+            total_unsynced += unsynced
+            total_failed += failed
+            any_syncing = any_syncing or is_syncing
+
+            results.append({
+                'fb_id': row['id'],
+                'name': row['name'],
+                'type': row['filebase_type'] or 'local',
+                'kb_sync_enabled': bool(row['is_synced_to_kb']),
+                'is_syncing': is_syncing,
+                'syncable_files': syncable,
+                'synced_files': synced,
+                'unsynced_files': unsynced,
+                'pending_files': pending,
+                'failed_files': failed,
+                'filename_only_files': status_counts.get('filename_only', 0),
+                'tracked_files': tracked,
+                'last_sync': datetime.fromtimestamp(last_sync).strftime('%Y-%m-%d %H:%M') if last_sync else None,
+            })
+
+        summary = {
+            'filebase_count': len(results),
+            'syncing_now': any_syncing,
+            'unsynced_files': total_unsynced,
+            'pending_files': total_pending,
+            'failed_files': total_failed,
+            'all_synced': (not any_syncing and total_unsynced == 0 and total_failed == 0),
+        }
+        return json.dumps({"success": True, "filebases": results, "summary": summary}, ensure_ascii=False)
+    except Exception as e:
+        logger.error("fb_sync_status failed: %s", e)
+        return json.dumps({"success": False, "error": f"查询同步状态失败: {str(e)}"}, ensure_ascii=False)
 
 
 def _execute_fb_browse(args: Dict[str, Any], user_id: str) -> str:
@@ -959,6 +1074,7 @@ def _reload_user_tools():
             WEB_SEARCH_SCHEMA, WIKI_READ_SCHEMA, WIKI_SEARCH_SCHEMA,
             FB_LIST_SCHEMA, FB_BROWSE_SCHEMA, FB_READ_SCHEMA,
             FB_SEARCH_SCHEMA, FB_CREATE_SCHEMA, FB_MOVE_RENAME_SCHEMA,
+            FB_SYNC_STATUS_SCHEMA,
             TOOL_CREATE_SCHEMA, TOOL_APPROVE_SCHEMA,
         ] + schemas
     except Exception as e:
@@ -1070,6 +1186,7 @@ def _execute_tool_create(args: Dict[str, Any], user_id: str) -> str:
         "memory", "skill_manage", "session_search", "web_search",
         "wiki_read", "wiki_search",
         "fb_list", "fb_browse", "fb_read", "fb_search", "fb_create", "fb_move_rename",
+        "fb_sync_status",
         "tool_create",
     }
     if name in builtin_tools:
@@ -1234,6 +1351,8 @@ def execute_tool_call(tool_name: str, args: Dict[str, Any], user_id: str) -> str
             return _execute_fb_create(args, user_id)
         elif tool_name == "fb_move_rename":
             return _execute_fb_move_rename(args, user_id)
+        elif tool_name == "fb_sync_status":
+            return _execute_fb_sync_status(args, user_id)
         elif tool_name == "tool_create":
             return _execute_tool_create(args, user_id)
         elif tool_name == "tool_approve":

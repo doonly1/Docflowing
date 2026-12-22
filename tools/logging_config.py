@@ -73,5 +73,39 @@ def _suppress_noisy_loggers():
         logging.getLogger(logger_name).setLevel(logging.ERROR)
 
 
+_file_logging_attached = False
+
+
+def attach_file_logging():
+    """额外把日志写入 <运行时目录>/logs/app.log（按天切分，保留 7 天）。
+
+    桌面端多以 pythonw 启动，没有控制台，stdout 日志拿不到；
+    落盘后「请求中断/生成异常」这类问题才有据可查。
+    """
+    global _file_logging_attached
+    if _file_logging_attached:
+        return
+    try:
+        from server.workspace import _get_workspace_dir
+        log_dir = os.path.join(_get_workspace_dir(), 'logs')
+        os.makedirs(log_dir, exist_ok=True)
+        from logging.handlers import TimedRotatingFileHandler
+        handler = TimedRotatingFileHandler(
+            os.path.join(log_dir, 'app.log'),
+            when='D', backupCount=7, encoding='utf-8',
+        )
+        handler.setLevel(logging.DEBUG)
+        handler.addFilter(RequestIDFilter())
+        handler.setFormatter(logging.Formatter(
+            '[%(asctime)s] [%(levelname)-7s] [%(request_id)s] %(name)s: %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S'
+        ))
+        logging.getLogger().addHandler(handler)
+        _file_logging_attached = True
+    except Exception:
+        # 日志落盘失败绝不能影响主流程
+        pass
+
+
 def get_logger(name):
     return logging.getLogger(name)
