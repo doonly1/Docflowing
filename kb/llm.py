@@ -388,6 +388,7 @@ def call_llm_with_tools(
     max_tokens: int = None,
     user_id: str = None,
     interrupt_event=None,
+    model: str = None,
 ) -> Dict[str, Any]:
     result = {
         "content": "",
@@ -409,7 +410,7 @@ def call_llm_with_tools(
     if err:
         logger.warning("LLM base_url 校验失败：%s", err)
         return None
-    model = cfg['model']
+    model = (model or '').strip() or cfg['model']
     temperature = temperature if temperature is not None else cfg.get('temperature', 0.7)
     max_tokens = max_tokens if max_tokens is not None else cfg.get('max_tokens', 4096)
 
@@ -512,6 +513,14 @@ def call_llm_with_tools(
     return result
 
 
+def _no_answer_fallback(total_tool_calls: int) -> str:
+    """工具轮次用尽但模型没给出正文时的兜底文案（不能给用户空白回复）"""
+    return (
+        f"（这一轮我调用了 {total_tool_calls} 次工具，仍没得出确定结论，先不再继续尝试。"
+        "可以把问题说得更具体些——例如指定文件库名称、目录或时间范围，我再查一次。）"
+    )
+
+
 def call_llm_with_tools_stream(
     system_prompt: str,
     user_query: str,
@@ -524,6 +533,7 @@ def call_llm_with_tools_stream(
     user_id: str = None,
     interrupt_event=None,
     sources: List[Dict] = None,
+    model: str = None,
 ):
     """
     流式版本的多轮工具调用 LLM 生成器。
@@ -545,7 +555,7 @@ def call_llm_with_tools_stream(
     if err:
         logger.warning("LLM base_url 校验失败：%s", err)
         return None
-    model = cfg['model']
+    model = (model or '').strip() or cfg['model']
     temperature = temperature if temperature is not None else cfg.get('temperature', 0.7)
     max_tokens = max_tokens if max_tokens is not None else cfg.get('max_tokens', 4096)
 
@@ -637,103 +647,110 @@ def call_llm_with_tools_stream(
                 delta = choices[0].get("delta", {})
                 finish_reason = choices[0].get("finish_reason")
 
-            # 文本 token
-            content = delta.get("content")
-            if content:
-                round_content += content
-                full_content += content
-                yield {"type": "token", "content": content}
+                # 文本 token
+                content = delta.get("content")
+                if content:
+                    round_content += content
+                    full_content += content
+                    yield {"type": "token", "content": content}
 
-            # 工具调用（流式增量）
-            tc_delta = delta.get("tool_calls")
-            if tc_delta:
-                for tc in tc_delta:
-                    idx = tc.get("index", 0)
-                    if idx not in tool_calls_buffer:
-                        tool_calls_buffer[idx] = {
-                            "id": tc.get("id", ""),
-                            "name": "",
-                            "arguments": "",
-                        }
-                    buf = tool_calls_buffer[idx]
-                    if tc.get("id"):
-                        buf["id"] = tc["id"]
-                    fn = tc.get("function", {})
-                    if fn.get("name"):
-                        buf["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        buf["arguments"] += fn["arguments"]
+                # 工具调用（流式增量）
+                tc_delta = delta.get("tool_calls")
+                if tc_delta:
+                    for tc in tc_delta:
+                        idx = tc.get("index", 0)
+                        if idx not in tool_calls_buffer:
+                            tool_calls_buffer[idx] = {
+                                "id": tc.get("id", ""),
+                                "name": "",
+                                "arguments": "",
+                            }
+                        buf = tool_calls_buffer[idx]
+                        if tc.get("id"):
+                            buf["id"] = tc["id"]
+                        fn = tc.get("function", {})
+                        if fn.get("name"):
+                            buf["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            buf["arguments"] += fn["arguments"]
 
-            if finish_reason == "tool_calls":
-                # 构建 assistant 消息加入对话历史
-                assistant_msg = {"role": "assistant", "content": round_content or None}
-                tool_calls_list = []
-                for idx in sorted(tool_calls_buffer.keys()):
-                    buf = tool_calls_buffer[idx]
-                    tool_calls_list.append({
-                        "id": buf["id"],
-                        "type": "function",
-                        "function": {"name": buf["name"], "arguments": buf["arguments"]},
-                    })
-                assistant_msg["tool_calls"] = tool_calls_list
-                messages.append(assistant_msg)
+                if finish_reason == "tool_calls":
+                    # 构建 assistant 消息加入对话历史
+                    assistant_msg = {"role": "assistant", "content": round_content or None}
+                    tool_calls_list = []
+                    for idx in sorted(tool_calls_buffer.keys()):
+                        buf = tool_calls_buffer[idx]
+                        tool_calls_list.append({
+                            "id": buf["id"],
+                            "type": "function",
+                            "function": {"name": buf["name"], "arguments": buf["arguments"]},
+                        })
+                    assistant_msg["tool_calls"] = tool_calls_list
+                    messages.append(assistant_msg)
 
-                # 逐个执行工具
-                for tc_data in tool_calls_list:
-                    if interrupt_event and interrupt_event.is_set():
-                        yield {"type": "interrupted"}
-                        return
+                    # 逐个执行工具
+                    for tc_data in tool_calls_list:
+                        if interrupt_event and interrupt_event.is_set():
+                            yield {"type": "interrupted"}
+                            return
 
-                    tc_id = tc_data["id"]
-                    fn_data = tc_data["function"]
-                    tool_name = fn_data.get("name", "")
-                    try:
-                        args = json.loads(fn_data.get("arguments", "{}"))
-                    except json.JSONDecodeError:
-                        args = {}
-
-                    logger.info("Tool call: %s(%s)", tool_name, json.dumps(args, ensure_ascii=False)[:200])
-                    total_tool_calls += 1
-                    yield {"type": "tool_call", "name": tool_name, "arguments": args}
-
-                    tool_result = tool_executor(tool_name, args)
-                    yield {"type": "tool_result", "tool_name": tool_name, "result": tool_result}
-
-                    # 将工具自动搜索到的结果也加入参考来源
-                    if sources is not None:
+                        tc_id = tc_data["id"]
+                        fn_data = tc_data["function"]
+                        tool_name = fn_data.get("name", "")
                         try:
-                            result_data = json.loads(tool_result)
-                            if result_data.get("success"):
-                                existing_paths = {s.get("path") for s in sources}
-                                if tool_name == "wiki_search":
-                                    for r in result_data.get("results", []):
-                                        if r["path"] not in existing_paths:
-                                            sources.append({"path": r["path"], "title": r["title"]})
-                                    yield {"type": "source", "sources": sources}
-                                elif tool_name == "web_search":
-                                    for r in result_data.get("results", []):
-                                        url = r.get("url", "")
-                                        if url and url not in existing_paths:
-                                            sources.append({"path": url, "title": r.get("title", url), "_type": "web"})
-                                    yield {"type": "source", "sources": sources}
-                        except (json.JSONDecodeError, KeyError):
-                            pass
+                            args = json.loads(fn_data.get("arguments", "{}"))
+                        except json.JSONDecodeError:
+                            args = {}
 
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc_id,
-                        "content": tool_result,
-                    })
+                        logger.info("Tool call: %s(%s)", tool_name, json.dumps(args, ensure_ascii=False)[:200])
+                        total_tool_calls += 1
+                        yield {"type": "tool_call", "name": tool_name, "arguments": args}
 
-                tool_calls_invoked = True
-                break  # 跳出 line 循环，进入下一轮
+                        tool_result = tool_executor(tool_name, args)
+                        yield {"type": "tool_result", "tool_name": tool_name, "result": tool_result}
 
-            if finish_reason == "stop":
-                done_event = {"type": "done", "content": full_content, "tool_calls": total_tool_calls}
-                if response_model:
-                    done_event["model"] = response_model
-                yield done_event
-                return
+                        # 将工具自动搜索到的结果也加入参考来源
+                        if sources is not None:
+                            try:
+                                result_data = json.loads(tool_result)
+                                if result_data.get("success"):
+                                    existing_paths = {s.get("path") for s in sources}
+                                    if tool_name == "wiki_search":
+                                        for r in result_data.get("results", []):
+                                            if r["path"] not in existing_paths:
+                                                sources.append({"path": r["path"], "title": r["title"]})
+                                        yield {"type": "source", "sources": sources}
+                                    elif tool_name == "web_search":
+                                        for r in result_data.get("results", []):
+                                            url = r.get("url", "")
+                                            if url and url not in existing_paths:
+                                                sources.append({"path": url, "title": r.get("title", url), "_type": "web"})
+                                        yield {"type": "source", "sources": sources}
+                            except (json.JSONDecodeError, KeyError):
+                                pass
+
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": tool_result,
+                        })
+
+                    tool_calls_invoked = True
+                    break  # 跳出 line 循环，进入下一轮
+
+                if finish_reason == "stop":
+                    if not full_content:
+                        if not total_tool_calls:
+                            yield {"type": "error", "message": "模型没有返回任何内容，请重试或更换模型"}
+                            return
+                        done_event = {"type": "done", "content": _no_answer_fallback(total_tool_calls),
+                                      "tool_calls": total_tool_calls, "fallback": True}
+                    else:
+                        done_event = {"type": "done", "content": full_content, "tool_calls": total_tool_calls}
+                    if response_model:
+                        done_event["model"] = response_model
+                    yield done_event
+                    return
 
         except requests.exceptions.ChunkedEncodingError as e:
             logger.error("LLM 流式传输中断 (ChunkedEncodingError): %s", e)
@@ -770,6 +787,19 @@ def call_llm_with_tools_stream(
         if not tool_calls_invoked:
             break
 
+    # 轮次用尽仍无正文：不能给用户一个空白气泡，说明清楚并给出下一步建议
+    if not full_content:
+        if total_tool_calls:
+            done_event = {"type": "done", "content": _no_answer_fallback(total_tool_calls),
+                          "tool_calls": total_tool_calls, "fallback": True}
+            if response_model:
+                done_event["model"] = response_model
+            yield done_event
+            return
+
+        yield {"type": "error", "message": "模型没有返回任何内容，请重试或更换模型"}
+        return
+
     done_event = {"type": "done", "content": full_content, "tool_calls": total_tool_calls}
     if response_model:
         done_event["model"] = response_model
@@ -805,7 +835,7 @@ def call_anthropic_messages(
         result["error"] = str(e)
         return result
 
-    model = _get_anthropic_model(user_id)
+    model = _get_anthropic_model(user_id, model)
     max_tok = max_tokens or 4096
     temp = temperature if temperature is not None else 0.7
     anthropic_tools = _convert_to_anthropic_tools(tools) if tools else None
@@ -880,6 +910,7 @@ def call_anthropic_messages_stream(
     user_id: str = None,
     interrupt_event=None,
     sources: List[Dict] = None,
+    model: str = None,
 ):
     """通过 CC Switch 代理 + Anthropic SDK 发送请求（流式）"""
     try:
@@ -891,7 +922,7 @@ def call_anthropic_messages_stream(
         yield {"type": "error", "message": str(e)}
         return
 
-    model = _get_anthropic_model(user_id)
+    model = _get_anthropic_model(user_id, model)
     max_tok = max_tokens or 4096
     temp = temperature if temperature is not None else 0.7
     anthropic_tools = _convert_to_anthropic_tools(tools) if tools else None
@@ -1051,7 +1082,10 @@ def _get_anthropic_client(user_id: str = None):
     return Anthropic(api_key="cc-switch", base_url=base_url)
 
 
-def _get_anthropic_model(user_id: str = None) -> str:
+def _get_anthropic_model(user_id: str = None, model: str = None) -> str:
+    # 对话窗口里临时选的模型优先于配置里的默认模型
+    if model and model.strip() and model.strip() != 'default':
+        return model.strip()
     cfg = get_effective_llm_config(user_id)
     model = cfg.get('model')
     # 如果用户没有配置 model，或 get_effective_llm_config 设置的是占位 'default'，
