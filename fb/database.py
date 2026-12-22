@@ -70,9 +70,11 @@ def get_db():
     if not hasattr(_local, 'conn') or _local.conn is None:
         db_path = get_db_path()
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        # 同步线程/后台扫描会并发写同一库：加长等待，避免瞬间报 database is locked
+        conn.execute("PRAGMA busy_timeout=30000")
         init_db(conn)
         _local.conn = conn
     return _local.conn

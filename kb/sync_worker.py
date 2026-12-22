@@ -54,6 +54,9 @@ class SyncWorker:
         self._processing_filebases: Set[str] = set()
         self._trigger_queue: Queue = Queue()
         self._trigger_event = threading.Event()
+        # 正在同步中的文件库再次被触发时先挂起，等当前这轮结束再补一次（避免忙等空转）
+        self._deferred_triggers: Dict[str, tuple] = {}
+        self._defer_logged: Set[str] = set()
         self._max_concurrent = 3
         self._semaphore = threading.Semaphore(self._max_concurrent)
 
@@ -95,6 +98,7 @@ class SyncWorker:
         """同步线程主循环 - 事件驱动 + 定时轮询"""
         self._run_migration_once()
         while self._running:
+            self._promote_deferred_triggers()
             self._process_triggered_syncs()
 
             # 定时轮询：检测 OS 级文件变动（目录删除、新增文件等）
@@ -112,16 +116,29 @@ class SyncWorker:
             self._trigger_event.wait(timeout=1)
             self._trigger_event.clear()
 
+    def _promote_deferred_triggers(self):
+        """把已经不再处理中的挂起触发重新放回队列（每轮主循环检查一次）"""
+        if not self._deferred_triggers:
+            return
+        for fb_id in list(self._deferred_triggers.keys()):
+            if fb_id not in self._processing_filebases:
+                user_id, _ = self._deferred_triggers.pop(fb_id)
+                self._defer_logged.discard(fb_id)
+                self._trigger_queue.put((user_id, fb_id))
+
     def _process_triggered_syncs(self):
         """处理手动触发的同步请求"""
-        skipped = []  # 正在处理中的项，处理完后放回队列
         while True:
             try:
                 user_id, filebase_id = self._trigger_queue.get_nowait()
 
                 if filebase_id in self._processing_filebases:
-                    logger.info(f"Filebase {filebase_id} already being processed, deferring")
-                    skipped.append((user_id, filebase_id))
+                    # 挂起到当前这轮同步结束（由 _promote_deferred_triggers 补触发），
+                    # 不能直接放回队列 + set event：那样 wait() 立刻返回会形成忙等死循环
+                    self._deferred_triggers[filebase_id] = (user_id, filebase_id)
+                    if filebase_id not in self._defer_logged:
+                        self._defer_logged.add(filebase_id)
+                        logger.info(f"Filebase {filebase_id} already being processed, will retrigger after it finishes")
                     continue
 
                 thread = threading.Thread(
@@ -133,11 +150,6 @@ class SyncWorker:
 
             except Empty:
                 break
-
-        # 把跳过的项放回队列，等待下次轮询时重新处理
-        for item in skipped:
-            self._trigger_queue.put(item)
-            self._trigger_event.set()
 
     def _sync_all_enabled_filebases(self):
         """扫描所有启用了同步的文件库"""
@@ -238,6 +250,9 @@ class SyncWorker:
 
         finally:
             self._processing_filebases.discard(filebase_id)
+            # 挂着同一个文件库的补触发：唤醒一次主循环把它放回队列（只唤醒一次，不会空转）
+            if filebase_id in self._deferred_triggers:
+                self._trigger_event.set()
 
     def _get_filebase_info(self, filebase_id: str) -> Optional[Dict]:
         """获取文件库信息"""
@@ -461,6 +476,8 @@ class SyncWorker:
                             current_files: Dict, state) -> None:
         """为非 syncable 文件建立文件名索引，使其可通过文件名/路径搜索到"""
         filename_updates = []
+        index_fail_count = 0
+        index_fail_samples = []
 
         for relative_path, file_info in current_files.items():
             if file_info['syncable']:
@@ -497,9 +514,17 @@ class SyncWorker:
                 update_search_index(user_id, kb_relative_path, title, content)
                 filename_updates.append((relative_path, source_mtime, 'filename_only', None, time.time()))
             except Exception as e:
-                logger.error(f"Failed to index filename for {relative_path}: {e}")
+                index_fail_count += 1
+                if len(index_fail_samples) < 3:
+                    index_fail_samples.append(f"{relative_path}: {e}")
                 filename_updates.append((relative_path, source_mtime, 'failed', str(e), None))
 
+        if index_fail_count:
+            # 逐文件报错在几千个文件时会刷屏，改为每批汇总一行（保留 3 个样例）
+            logger.error(
+                f"Filebase {filebase_id}: {index_fail_count} filenames failed to index "
+                f"(samples: {'; '.join(index_fail_samples)})"
+            )
         if filename_updates:
             self._state_manager.batch_update_file_states(
                 user_id, filebase_id, filename_updates
@@ -545,6 +570,8 @@ class SyncWorker:
         synced_paths = set(state.files.keys())
 
         deleted_paths = synced_paths - current_paths
+        delete_fail_count = 0
+        delete_fail_samples = []
 
         for relative_path in deleted_paths:
             try:
@@ -560,7 +587,15 @@ class SyncWorker:
                 logger.debug(f"Deleted synced file: {relative_path}")
 
             except Exception as e:
-                logger.error(f"Failed to delete synced file {relative_path}: {e}")
+                delete_fail_count += 1
+                if len(delete_fail_samples) < 3:
+                    delete_fail_samples.append(f"{relative_path}: {e}")
+
+        if delete_fail_count:
+            logger.error(
+                f"Filebase {filebase_id}: {delete_fail_count} synced files failed to delete "
+                f"(samples: {'; '.join(delete_fail_samples)})"
+            )
 
     def get_sync_status(self, user_id: str, filebase_id: str) -> Dict:
         """获取同步状态"""
