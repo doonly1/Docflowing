@@ -23,6 +23,8 @@ jobs:
 
       - name: 校验依赖清单一致
         shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
         run: |
           python - <<'PY'
           import re
@@ -40,8 +42,8 @@ jobs:
           lock = names('requirements-lock.txt')
           missing = sorted(req - lock)
           if missing:
-              raise SystemExit(f"requirements-lock.txt 缺少 requirements.txt 中的包: {missing}")
-          print(f"依赖清单一致: {len(req)} 个包")
+              raise SystemExit(f"requirements-lock.txt misses packages from requirements.txt: {missing}")
+          print(f"Dependencies consistent: {len(req)} packages")
           PY
 
       - name: 安装 NSIS（生成安装包）
