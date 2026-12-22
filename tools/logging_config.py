@@ -68,16 +68,16 @@ def setup_logging(level=None):
 
 
 def _suppress_noisy_loggers():
-    """将已知的嘈杂日志器提升到 ERROR 级别"""
-    for logger_name in ('zeroconf', 'asyncio'):
-        logging.getLogger(logger_name).setLevel(logging.ERROR)
+    """将已知的嘈杂日志器降级（zeroconf WinError 59 已被内部捕获；werkzeug 访问日志噪音太大）"""
+    for logger_name in ('zeroconf', 'asyncio', 'werkzeug'):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
 _file_logging_attached = False
 
 
 def attach_file_logging():
-    """额外把日志写入 <运行时目录>/logs/app.log（按天切分，保留 7 天）。
+    """额外把日志写入 <运行时目录>/logs/app.log（按 20MB 切分，保留 7 份，磁盘上限约 140MB）。
 
     桌面端多以 pythonw 启动，没有控制台，stdout 日志拿不到；
     落盘后「请求中断/生成异常」这类问题才有据可查。
@@ -89,10 +89,10 @@ def attach_file_logging():
         from server.workspace import _get_workspace_dir
         log_dir = os.path.join(_get_workspace_dir(), 'logs')
         os.makedirs(log_dir, exist_ok=True)
-        from logging.handlers import TimedRotatingFileHandler
-        handler = TimedRotatingFileHandler(
+        from logging.handlers import RotatingFileHandler
+        handler = RotatingFileHandler(
             os.path.join(log_dir, 'app.log'),
-            when='D', backupCount=7, encoding='utf-8',
+            maxBytes=20 * 1024 * 1024, backupCount=7, encoding='utf-8',
         )
         handler.setLevel(logging.DEBUG)
         handler.addFilter(RequestIDFilter())

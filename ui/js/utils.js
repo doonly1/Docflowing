@@ -134,11 +134,12 @@
             var parseJson = options.parseJson === true;
             var showError = options.showError !== false;
             var controller = null;
+            var timer = null;
 
             if (timeout > 0) {
                 controller = new AbortController();
                 options.signal = controller.signal;
-                setTimeout(function() { controller.abort(); }, timeout);
+                timer = setTimeout(function() { controller.abort(); }, timeout);
             }
 
             try {
@@ -148,7 +149,11 @@
                     if (showError) showToast(errMsg, 'error');
                     throw new Error(errMsg);
                 }
-                if (!parseJson) return response;
+                if (!parseJson) {
+                    // 超时只约束"等到响应头"：正文由调用方自己读（如 SSE 流），不能被定时器掐断
+                    if (timer) { clearTimeout(timer); timer = null; }
+                    return response;
+                }
                 var data = await response.json();
                 if (data && data.success === false && showError) {
                     showToast(data.message || '操作失败', 'error');
@@ -164,6 +169,8 @@
                     showToast('网络错误: ' + e.message, 'error');
                 }
                 throw e;
+            } finally {
+                if (timer) clearTimeout(timer);
             }
         }
 

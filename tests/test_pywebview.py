@@ -318,14 +318,22 @@ class TestSingleInstance:
                 sock1.close()
 
     def test_lock_port_offset(self):
-        """锁端口应为 Flask 端口+1000"""
-        # 验证逻辑：desktop_app 中 try_lock 使用 port + 1000
+        """锁端口应为 Flask 端口+1000；用随机空闲端口，避免和正在运行的应用(锁 5000)冲突"""
+        import random
         from desktop_app import _try_lock
-        # 绑定一个端口
-        sock = _try_lock(4000)
-        assert sock is not None
-        # 验证绑定的是 5000（4000+1000）
-        if sock:
+
+        sock = None
+        flask_port = None
+        for _ in range(50):
+            flask_port = random.randint(20000, 40000)
+            sock = _try_lock(flask_port)
+            if sock is not None:
+                break
+        assert sock is not None, '没找到可用端口'
+        try:
+            # 验证同一 flask 端口重复加锁会被拒绝（即锁端口 = flask_port + 1000 生效）
+            assert _try_lock(flask_port) is None
+        finally:
             sock.close()
 
 
